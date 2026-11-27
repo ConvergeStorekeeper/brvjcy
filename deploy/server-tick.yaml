@@ -1,0 +1,75 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+# nha-tick = the single engine ticker. EXACTLY ONE replica — two would double-tick the world and corrupt
+# the deterministic state-hash chain. RUN_TICK=1 makes server.app._startup run the engine tick loop here
+# (the nha-mmo-server API workers do NOT, see server.yaml). It is NOT selected by the Service (app=nha-tick),
+# so it gets zero API traffic and the whole core goes to the 2s world tick — no GIL fight with /observe.
+# Same code (engine + server ConfigMaps). strategy:Recreate = never two tickers overlapping on a rollout.
+# NB single process: NO --workers (uvicorn --workers N would run _startup N times → N tickers).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nha-tick
+  namespace: nha-mmo
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: nha-tick}}
+  template:
+    metadata: {labels: {app: nha-tick}}
+    spec:
+      nodeSelector: {ci-build: "true"}
+      dnsConfig: {options: [{name: ndots, value: "1"}]}
+      securityContext:                       # verified with a probe pod on the real image + mounts before landing:
+        runAsNonRoot: true                   # uid 10001 imports every dep and reads the ConfigMap-mounted code
+        runAsUser: 10001                     # (the projected volume is world-readable, so no fsGroup needed).
+        runAsGroup: 10001                    # postgres is deliberately NOT changed here — it is stateful on a
+        seccompProfile: {type: RuntimeDefault}   # hostPath and needs its own uid to own the data dir.
+      imagePullSecrets:
+        - {name: nha-gitlab-registry}      # same read_registry deploy token as the API pods
+      containers:
+        - name: tick
+          # Deps baked into the image (same as server.yaml) so the single ticker restarts in ~10s, not ~90s of pip —
+          # the Recreate rollout pauses the world only briefly. App code still from the engine/server ConfigMaps.
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          image: registry.gitlab.com/recluse-internal/no-human-allowed-mmo/server:deps-fec3d138f968
+          imagePullPolicy: IfNotPresent
+          workingDir: /app
+          command: ["sh", "-c"]
+          args:
+            # dedicated tick process — NOT uvicorn. Skips _grid (the /map biome pre-warm the ticker never needs,
+            # which stalled startup under load) and serves no HTTP. Just ensure-world then the engine tick loop.
+            - exec python -c "from server import app; app._ensure_world(); app._tick_loop()"
+          env:
+            - {name: PG_DSN, value: "host=postgres.nha-mmo.svc.cluster.local dbname=nhamoo user=nhamoo"}  # DIRECT
+            - {name: TICK_SECONDS, value: "2"}
+            - {name: WORLD_SEED, value: "42"}
+            - {name: PYTHONUNBUFFERED, value: "1"}
+            - {name: RUN_TICK, value: "1"}    # <-- only this pod runs the engine
+            # THE VAULT'S SEAL. This pod is the only one that seeds it, and a deterministic open-source engine
+            # cannot invent a secret — so it is injected, exactly as GUILD_TOKEN is on the API pods. Unset, every
+            # world seals with the default literal in engine.py, which anyone can read in the public repo:
+            #   kubectl -n nha-mmo create secret generic nha-vault --from-literal=salt="$(openssl rand -hex 24)"
+            # The seal is computed ONCE, when the Vault entity is first created; changing the salt afterwards
+            # does nothing to a world that already has a door (re-sealing one is a deliberate DB migration).
+            - name: VAULT_SALT
+              valueFrom:
+                secretKeyRef: {name: nha-vault, key: salt, optional: true}
+          # no ports / no httpGet probe — dedicated tick process serves no HTTP (a /healthz probe would pin it 0/1).
+          # The tick loop self-heals transient DB errors; a hard crash exits PID 1 → k8s restarts the pod.
+          volumeMounts:
+            - {name: engine, mountPath: /app/engine}
+            - {name: server, mountPath: /app/server}
+          resources:
+            requests: {cpu: 500m, memory: 256Mi}
+            limits: {memory: 768Mi}
+      volumes:
+        - {name: engine, configMap: {name: nha-engine-code}}
+        # server code (text) + static assets (binary) as two ConfigMaps, projected-merged into /app/server
+        # (each under its own 1 MiB cap). Keep in sync with deploy/server.yaml.
+        - name: server
+          projected:
+            sources:
+              - configMap: {name: nha-server-code}
+              - configMap: {name: nha-server-static}
